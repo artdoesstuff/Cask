@@ -157,4 +157,4 @@ Define any of these before `#include "cask.hpp"` to tune safety limits:
 
 ## License
 
-MIT License — see `LICENSE` for details.
+MIT. See [LICENSE](LICENSE).
