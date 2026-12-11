@@ -1,12 +1,13 @@
 /**
  * @file cask.hpp
- * @brief Cask v1.0.0 — Single-header C++17 binary serialization library
+ * @brief Cask v1.1.0 — Single-header C++17/C++20 binary serialization library
  *
- * Safe, portable, zero-dependency binary serialization for modern C++17.
+ * Safe, portable, zero-dependency binary serialization for modern C++17 and C++20.
  * Rebranded and rebuilt from SimpleDat with endian-portable wire encoding,
  * RTTI-free 64-bit type fingerprints, CRC-32 integrity checks, built-in
- * LZ77 compression, full STL vocabulary support, non-throwing Result<T>
- * APIs, header inspection, and race-free atomic file saves.
+ * LZ77 compression, full STL vocabulary support, keyed schema-evolving
+ * Bundles, stream I/O, non-throwing Result<T> APIs, header inspection,
+ * and race-free atomic file saves.
  *
  * Wire Format (Cask v1, 28-byte fixed header, explicit Little-Endian):
  *
@@ -14,7 +15,8 @@
  *   ------  ----  -------------------------------------------------------
  *   0       4     Magic bytes: 'C', 'A', 'S', 'K' (0x43 0x41 0x53 0x4B)
  *   4       2     Format version: 0x0001 (uint16_t LE)
- *   6       2     Flags bitmask (uint16_t LE; bit 0 = LZ77 compressed)
+ *   6       2     Flags bitmask (uint16_t LE; bit 0 = LZ77 compressed,
+ *                 bit 1 = skip type check)
  *   8       8     Portable 64-bit FNV-1a type fingerprint (uint64_t LE)
  *   16      4     Stored payload size in bytes (uint32_t LE)
  *   20      4     Uncompressed payload size in bytes (uint32_t LE)
@@ -36,6 +38,7 @@
  *
  * Compile:
  *   g++ -std=c++17 -Wall -Wextra -Wpedantic your_app.cpp
+ *   g++ -std=c++20 -Wall -Wextra -Wpedantic your_app.cpp
  *
  * License: MIT
  */
@@ -45,18 +48,25 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <forward_list>
 #include <fstream>
 #include <iomanip>
+#include <istream>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <optional>
+#include <ostream>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -83,7 +93,7 @@ namespace cask {
 // 1. Library Version & Configurable Safety Limits
 // ============================================================================
 
-inline constexpr const char* LIBRARY_VERSION = "1.0.0";
+inline constexpr const char* LIBRARY_VERSION = "1.1.0";
 inline constexpr std::uint16_t FORMAT_VERSION = 0x0001u;
 
 #ifndef CASK_MAX_FILE_BYTES
@@ -120,7 +130,8 @@ enum class ErrorCode : std::uint8_t {
     ChecksumMismatch,
     SizeLimitExceeded,
     CompressionError,
-    NestingDepthExceeded
+    NestingDepthExceeded,
+    KeyNotFound
 };
 
 class Error : public std::runtime_error {
@@ -173,6 +184,12 @@ class CompressionError : public DataError {
 public:
     explicit CompressionError(const std::string& msg)
         : DataError(msg, ErrorCode::CompressionError) {}
+};
+
+class KeyNotFoundError : public DataError {
+public:
+    explicit KeyNotFoundError(const std::string& msg)
+        : DataError(msg, ErrorCode::KeyNotFound) {}
 };
 
 template <typename T>
@@ -260,8 +277,9 @@ private:
 // ============================================================================
 
 struct SaveOptions {
-    bool compress = false;          ///< Enable built-in LZ77 payload compression
-    bool skip_type_check = false;   ///< Store FLAG_NO_TYPE_CHECK (advanced use)
+    bool compress = false;            ///< Enable built-in LZ77 payload compression
+    bool skip_type_check = false;     ///< Store FLAG_NO_TYPE_CHECK (advanced use)
+    bool create_directories = false;  ///< Create missing parent directories on file save
 };
 
 struct FileInfo {
@@ -299,6 +317,14 @@ struct Serializer;
  */
 template <typename T, typename Enable = void>
 struct TypeTag;
+
+/**
+ * Convenience helper returning the portable 64-bit structural fingerprint of `T`.
+ */
+template <typename T>
+inline std::uint64_t type_fingerprint() noexcept {
+    return TypeTag<std::decay_t<T>>::hash();
+}
 
 // ============================================================================
 // 5. Internal Implementation
@@ -430,6 +456,14 @@ inline constexpr std::uint64_t fnv1a_u64(std::uint64_t h, std::uint64_t v) noexc
     return h;
 }
 
+template <typename T>
+struct TypeHashRecursionGuard {
+    static bool& active() noexcept {
+        thread_local bool in_progress = false;
+        return in_progress;
+    }
+};
+
 // ----------------------------------------------------------------------------
 // 5.5 ByteWriter & ByteReader (Fast, Bounds-Checked In-Memory Buffers)
 // ----------------------------------------------------------------------------
@@ -555,12 +589,15 @@ public:
         return static_cast<std::size_t>(count);
     }
 
-    std::size_t read_string_length() {
+    std::size_t read_string_length(const char* context = "std::string",
+                                   std::size_t unit_bytes = 1u) {
         const std::uint64_t len = read_u64();
-        if (len > MAX_STRING_BYTES || len > static_cast<std::uint64_t>(remaining())) {
+        const std::uint64_t max_units_by_limit = MAX_STRING_BYTES / static_cast<std::uint64_t>(unit_bytes);
+        const std::uint64_t max_units_by_rem = static_cast<std::uint64_t>(remaining() / unit_bytes);
+        if (len > max_units_by_limit || len > max_units_by_rem) {
             std::ostringstream oss;
-            oss << "Corrupt data: std::string claims length " << len
-                << " bytes (remaining " << remaining() << " bytes)";
+            oss << "Corrupt data: " << context << " claims length " << len
+                << " units (remaining " << remaining() << " bytes)";
             throw DataError(oss.str());
         }
         return static_cast<std::size_t>(len);
@@ -600,9 +637,9 @@ struct ScopeGuard {
 };
 
 // ----------------------------------------------------------------------------
-// 5.6 Built-in Zero-Dependency LZ77 Block Codec
+// 5.6 Built-in Zero-Dependency LZ77 Block Codec (Hash-Chain Accelerated)
 //
-// Format: stream of tokens.
+// Format (100% compatible with Cask v1.0.0): stream of tokens.
 //   Token byte `t`:
 //     - If (t & 0x80) == 0: Literal run of length (t + 1) in [1..128],
 //       followed by (t + 1) raw literal bytes.
@@ -618,11 +655,16 @@ inline std::vector<std::uint8_t> lz_compress(const std::uint8_t* src, std::size_
 
     constexpr std::size_t HASH_BITS = 14u;
     constexpr std::size_t HASH_SIZE = 1u << HASH_BITS;
+    constexpr std::size_t WINDOW_SIZE = 65536u;
+    constexpr std::size_t WINDOW_MASK = WINDOW_SIZE - 1u;
     constexpr std::size_t MAX_OFFSET = 65535u;
     constexpr std::size_t MIN_MATCH = 3u;
     constexpr std::size_t MAX_MATCH = 130u;
+    constexpr std::size_t CHAIN_DEPTH = 4u;
+    constexpr std::uint32_t NIL = 0xFFFFFFFFu;
 
-    std::vector<std::uint32_t> head(HASH_SIZE, 0xFFFFFFFFu);
+    std::vector<std::uint32_t> head(HASH_SIZE, NIL);
+    std::vector<std::uint32_t> prev_chain(WINDOW_SIZE, NIL);
 
     auto hash3 = [](const std::uint8_t* p) noexcept -> std::size_t {
         const std::uint32_t v =
@@ -630,6 +672,12 @@ inline std::vector<std::uint8_t> lz_compress(const std::uint8_t* src, std::size_
             (static_cast<std::uint32_t>(p[1]) << 8u) |
             (static_cast<std::uint32_t>(p[2]) << 16u);
         return ((v * 2654435761u) >> (32u - HASH_BITS)) & (HASH_SIZE - 1u);
+    };
+
+    auto insert_pos = [&](std::size_t p) noexcept {
+        const std::size_t h = hash3(src + p);
+        prev_chain[p & WINDOW_MASK] = head[h];
+        head[h] = static_cast<std::uint32_t>(p);
     };
 
     std::size_t pos = 0;
@@ -650,19 +698,30 @@ inline std::vector<std::uint8_t> lz_compress(const std::uint8_t* src, std::size_
 
         if (pos + MIN_MATCH <= len) {
             const std::size_t h = hash3(src + pos);
-            const std::uint32_t prev = head[h];
+            std::uint32_t cand = head[h];
+            prev_chain[pos & WINDOW_MASK] = cand;
             head[h] = static_cast<std::uint32_t>(pos);
 
-            if (prev != 0xFFFFFFFFu && pos > prev && (pos - prev) <= MAX_OFFSET) {
-                const std::size_t max_l = std::min<std::size_t>(MAX_MATCH, len - pos);
-                std::size_t l = 0;
-                while (l < max_l && src[prev + l] == src[pos + l]) {
-                    ++l;
+            const std::size_t max_l = std::min<std::size_t>(MAX_MATCH, len - pos);
+            std::size_t steps = 0;
+            while (cand != NIL && steps < CHAIN_DEPTH) {
+                if (pos <= cand || (pos - cand) > MAX_OFFSET) break;
+                // Quick reject on current best_len byte before scanning
+                if (best_len < MIN_MATCH || src[cand + best_len] == src[pos + best_len]) {
+                    std::size_t l = 0;
+                    while (l < max_l && src[cand + l] == src[pos + l]) {
+                        ++l;
+                    }
+                    if (l >= MIN_MATCH && l > best_len) {
+                        best_len = l;
+                        best_off = pos - cand;
+                        if (best_len == max_l) break;
+                    }
                 }
-                if (l >= MIN_MATCH) {
-                    best_len = l;
-                    best_off = pos - prev;
-                }
+                const std::uint32_t next_cand = prev_chain[cand & WINDOW_MASK];
+                if (next_cand >= cand) break;  // Prevent cycle on wrapped slot
+                cand = next_cand;
+                ++steps;
             }
         }
 
@@ -674,11 +733,11 @@ inline std::vector<std::uint8_t> lz_compress(const std::uint8_t* src, std::size_
             out.push_back(off_bytes[0]);
             out.push_back(off_bytes[1]);
 
-            // Update hash table for intermediate positions for better ratio
-            const std::size_t limit = std::min<std::size_t>(pos + best_len,
-                                                            len >= MIN_MATCH ? len - MIN_MATCH + 1u : 0u);
+            const std::size_t limit = std::min<std::size_t>(
+                pos + best_len,
+                len >= MIN_MATCH ? len - MIN_MATCH + 1u : 0u);
             for (std::size_t k = pos + 1u; k < limit; ++k) {
-                head[hash3(src + k)] = static_cast<std::uint32_t>(k);
+                insert_pos(k);
             }
             pos += best_len;
             lit_start = pos;
@@ -747,6 +806,10 @@ inline std::vector<std::uint8_t> lz_decompress(const std::uint8_t* src,
 
 class WriteArchive {
 public:
+    static constexpr bool is_writing = true;
+    static constexpr bool is_reading = false;
+    static constexpr bool is_hashing = false;
+
     explicit WriteArchive(ByteWriter& w) noexcept : w_(w) {}
 
     template <typename... Args>
@@ -760,6 +823,10 @@ private:
 
 class ReadArchive {
 public:
+    static constexpr bool is_writing = false;
+    static constexpr bool is_reading = true;
+    static constexpr bool is_hashing = false;
+
     explicit ReadArchive(ByteReader& r) noexcept : r_(r) {}
 
     template <typename... Args>
@@ -773,6 +840,10 @@ private:
 
 class TypeHashArchive {
 public:
+    static constexpr bool is_writing = false;
+    static constexpr bool is_reading = false;
+    static constexpr bool is_hashing = true;
+
     explicit TypeHashArchive(std::uint64_t& h) noexcept : h_(h) {}
 
     template <typename... Args>
@@ -887,26 +958,44 @@ template <typename T, typename Enable>
 struct TypeTag {
     static std::uint64_t hash() noexcept {
         if constexpr (detail::has_intrusive_serialize_v<T>) {
+            bool& active = detail::TypeHashRecursionGuard<T>::active();
+            if (active) {
+                return detail::fnv1a_str(detail::FNV1A64_OFFSET, "rec:intrusive");
+            }
+            active = true;
             std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "intrusive{");
             T dummy{};
             detail::TypeHashArchive ar(h);
             dummy.serialize(ar);
             h = detail::fnv1a_update(h, '}');
+            active = false;
             return h;
         } else {
             static_assert(std::is_arithmetic_v<T> || std::is_enum_v<T>,
                           "Cask: no TypeTag<T> defined for this type. "
-                          "Use CASK_STRUCT(T, ...), define serialize(Archive&), "
-                          "or specialize cask::TypeTag<T>.");
+                          "Use CASK_STRUCT(T, ...), CASK_EMPTY_STRUCT(T), "
+                          "define serialize(Archive&), or specialize cask::TypeTag<T>.");
             return detail::FNV1A64_OFFSET;
         }
     }
 };
 
-// Arithmetic & Enum TypeTags (canonical size/signedness names — compiler independent!)
+// Arithmetic, std::byte, std::monostate & Enum TypeTags (canonical names)
 template <> struct TypeTag<bool> {
     static constexpr std::uint64_t hash() noexcept {
         return detail::fnv1a_str(detail::FNV1A64_OFFSET, "bool");
+    }
+};
+
+template <> struct TypeTag<std::byte> {
+    static constexpr std::uint64_t hash() noexcept {
+        return detail::fnv1a_str(detail::FNV1A64_OFFSET, "byte");
+    }
+};
+
+template <> struct TypeTag<std::monostate> {
+    static constexpr std::uint64_t hash() noexcept {
+        return detail::fnv1a_str(detail::FNV1A64_OFFSET, "monostate");
     }
 };
 
@@ -941,6 +1030,18 @@ template <> struct TypeTag<std::string> {
     }
 };
 
+template <> struct TypeTag<std::u16string> {
+    static constexpr std::uint64_t hash() noexcept {
+        return detail::fnv1a_str(detail::FNV1A64_OFFSET, "u16str");
+    }
+};
+
+template <> struct TypeTag<std::u32string> {
+    static constexpr std::uint64_t hash() noexcept {
+        return detail::fnv1a_str(detail::FNV1A64_OFFSET, "u32str");
+    }
+};
+
 template <> struct TypeTag<std::filesystem::path> {
     static constexpr std::uint64_t hash() noexcept {
         return detail::fnv1a_str(detail::FNV1A64_OFFSET, "path");
@@ -962,6 +1063,20 @@ template <typename T, std::size_t N> struct TypeTag<std::array<T, N>> {
     }
 };
 
+template <std::size_t N> struct TypeTag<std::bitset<N>> {
+    static constexpr std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "bitset<");
+        return detail::fnv1a_u64(h, static_cast<std::uint64_t>(N));
+    }
+};
+
+template <typename T> struct TypeTag<std::complex<T>> {
+    static constexpr std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "complex<");
+        return detail::fnv1a_u64(h, TypeTag<T>::hash());
+    }
+};
+
 template <typename T> struct TypeTag<std::deque<T>> {
     static std::uint64_t hash() noexcept {
         std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "deq<");
@@ -976,9 +1091,24 @@ template <typename T> struct TypeTag<std::list<T>> {
     }
 };
 
+template <typename T> struct TypeTag<std::forward_list<T>> {
+    static std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "flst<");
+        return detail::fnv1a_u64(h, TypeTag<T>::hash());
+    }
+};
+
 template <typename K, typename V> struct TypeTag<std::map<K, V>> {
     static std::uint64_t hash() noexcept {
         std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "map<");
+        h = detail::fnv1a_u64(h, TypeTag<K>::hash());
+        return detail::fnv1a_u64(h, TypeTag<V>::hash());
+    }
+};
+
+template <typename K, typename V> struct TypeTag<std::multimap<K, V>> {
+    static std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "mmap<");
         h = detail::fnv1a_u64(h, TypeTag<K>::hash());
         return detail::fnv1a_u64(h, TypeTag<V>::hash());
     }
@@ -992,6 +1122,14 @@ template <typename K, typename V> struct TypeTag<std::unordered_map<K, V>> {
     }
 };
 
+template <typename K, typename V> struct TypeTag<std::unordered_multimap<K, V>> {
+    static std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "ummap<");
+        h = detail::fnv1a_u64(h, TypeTag<K>::hash());
+        return detail::fnv1a_u64(h, TypeTag<V>::hash());
+    }
+};
+
 template <typename T> struct TypeTag<std::set<T>> {
     static std::uint64_t hash() noexcept {
         std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "set<");
@@ -999,9 +1137,23 @@ template <typename T> struct TypeTag<std::set<T>> {
     }
 };
 
+template <typename T> struct TypeTag<std::multiset<T>> {
+    static std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "mset<");
+        return detail::fnv1a_u64(h, TypeTag<T>::hash());
+    }
+};
+
 template <typename T> struct TypeTag<std::unordered_set<T>> {
     static std::uint64_t hash() noexcept {
         std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "uset<");
+        return detail::fnv1a_u64(h, TypeTag<T>::hash());
+    }
+};
+
+template <typename T> struct TypeTag<std::unordered_multiset<T>> {
+    static std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "umset<");
         return detail::fnv1a_u64(h, TypeTag<T>::hash());
     }
 };
@@ -1025,6 +1177,13 @@ template <typename... Ts> struct TypeTag<std::tuple<Ts...>> {
 template <typename T> struct TypeTag<std::optional<T>> {
     static std::uint64_t hash() noexcept {
         std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "opt<");
+        return detail::fnv1a_u64(h, TypeTag<T>::hash());
+    }
+};
+
+template <typename T> struct TypeTag<std::unique_ptr<T>> {
+    static std::uint64_t hash() noexcept {
+        std::uint64_t h = detail::fnv1a_str(detail::FNV1A64_OFFSET, "uptr<");
         return detail::fnv1a_u64(h, TypeTag<T>::hash());
     }
 };
@@ -1066,8 +1225,8 @@ struct Serializer {
         detail::has_intrusive_serialize_v<T>,
         "Cask: no serializer defined for this type (pointers and raw unannotated structs "
         "are intentionally rejected to prevent UB/padding leaks). "
-        "Use CASK_STRUCT(MyType, field1, field2), add a `serialize(Archive&)` method, "
-        "or specialize `cask::Serializer<MyType>`.");
+        "Use CASK_STRUCT(MyType, field1, field2), CASK_EMPTY_STRUCT(MyType), "
+        "add a `serialize(Archive&)` method, or specialize `cask::Serializer<MyType>`.");
 
     static void write(detail::ByteWriter& w, const T& value) {
         detail::ScopeGuard guard(w);
@@ -1097,6 +1256,24 @@ struct Serializer<bool> {
         }
         return b == 1u;
     }
+};
+
+// std::byte
+template <>
+struct Serializer<std::byte> {
+    static void write(detail::ByteWriter& w, std::byte v) {
+        w.write_u8(std::to_integer<std::uint8_t>(v));
+    }
+    static std::byte read(detail::ByteReader& r) {
+        return static_cast<std::byte>(r.read_u8());
+    }
+};
+
+// std::monostate (0 bytes on wire)
+template <>
+struct Serializer<std::monostate> {
+    static void write(detail::ByteWriter&, std::monostate) noexcept {}
+    static std::monostate read(detail::ByteReader&) noexcept { return {}; }
 };
 
 // Fixed-width & built-in integers (explicit Little-Endian)
@@ -1189,7 +1366,7 @@ struct Serializer<std::string> {
         if (!s.empty()) w.write_bytes(s.data(), s.size());
     }
     static std::string read(detail::ByteReader& r) {
-        const std::size_t len = r.read_string_length();
+        const std::size_t len = r.read_string_length("std::string", 1u);
         if (len == 0) return {};
         std::string s(len, '\0');
         r.read_bytes(s.data(), len);
@@ -1197,22 +1374,85 @@ struct Serializer<std::string> {
     }
 };
 
-// std::filesystem::path (portable UTF-8 string)
+// std::u16string (explicit Little-Endian UTF-16 code units)
 template <>
-struct Serializer<std::filesystem::path> {
-    static void write(detail::ByteWriter& w, const std::filesystem::path& p) {
-        Serializer<std::string>::write(w, p.u8string());
+struct Serializer<std::u16string> {
+    static void write(detail::ByteWriter& w, const std::u16string& s) {
+        w.write_u64(static_cast<std::uint64_t>(s.size()));
+        if (s.empty()) return;
+        if (detail::is_host_little_endian()) {
+            w.write_bytes(s.data(), s.size() * 2u);
+        } else {
+            for (char16_t ch : s) w.write_u16(static_cast<std::uint16_t>(ch));
+        }
     }
-    static std::filesystem::path read(detail::ByteReader& r) {
-        return std::filesystem::u8path(Serializer<std::string>::read(r));
+    static std::u16string read(detail::ByteReader& r) {
+        const std::size_t len = r.read_string_length("std::u16string", 2u);
+        if (len == 0) return {};
+        std::u16string s(len, u'\0');
+        if (detail::is_host_little_endian()) {
+            r.read_bytes(s.data(), len * 2u);
+        } else {
+            for (std::size_t i = 0; i < len; ++i) s[i] = static_cast<char16_t>(r.read_u16());
+        }
+        return s;
     }
 };
 
-// std::vector<T> (with safe LE bulk fast-path for arithmetic scalars)
+// std::u32string (explicit Little-Endian UTF-32 code units)
+template <>
+struct Serializer<std::u32string> {
+    static void write(detail::ByteWriter& w, const std::u32string& s) {
+        w.write_u64(static_cast<std::uint64_t>(s.size()));
+        if (s.empty()) return;
+        if (detail::is_host_little_endian()) {
+            w.write_bytes(s.data(), s.size() * 4u);
+        } else {
+            for (char32_t ch : s) w.write_u32(static_cast<std::uint32_t>(ch));
+        }
+    }
+    static std::u32string read(detail::ByteReader& r) {
+        const std::size_t len = r.read_string_length("std::u32string", 4u);
+        if (len == 0) return {};
+        std::u32string s(len, U'\0');
+        if (detail::is_host_little_endian()) {
+            r.read_bytes(s.data(), len * 4u);
+        } else {
+            for (std::size_t i = 0; i < len; ++i) s[i] = static_cast<char32_t>(r.read_u32());
+        }
+        return s;
+    }
+};
+
+// std::filesystem::path (portable UTF-8 string; C++17 and C++20 compatible)
+template <>
+struct Serializer<std::filesystem::path> {
+    static void write(detail::ByteWriter& w, const std::filesystem::path& p) {
+#if defined(__cpp_char8_t)
+        const std::u8string u8 = p.u8string();
+        const std::string s(reinterpret_cast<const char*>(u8.data()), u8.size());
+        Serializer<std::string>::write(w, s);
+#else
+        Serializer<std::string>::write(w, p.u8string());
+#endif
+    }
+    static std::filesystem::path read(detail::ByteReader& r) {
+        const std::string s = Serializer<std::string>::read(r);
+#if defined(__cpp_char8_t)
+        std::u8string u8(reinterpret_cast<const char8_t*>(s.data()), s.size());
+        return std::filesystem::path(std::move(u8));
+#else
+        return std::filesystem::u8path(s);
+#endif
+    }
+};
+
+// std::vector<T> (with safe LE bulk fast-path for arithmetic scalars & std::byte)
 template <typename T>
 struct Serializer<std::vector<T>> {
     static constexpr bool kBulkFastPath =
-        std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && (sizeof(T) <= 8u);
+        (std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && (sizeof(T) <= 8u)) ||
+        std::is_same_v<T, std::byte>;
 
     static void write(detail::ByteWriter& w, const std::vector<T>& vec) {
         detail::ScopeGuard guard(w);
@@ -1230,7 +1470,8 @@ struct Serializer<std::vector<T>> {
 
     static std::vector<T> read(detail::ByteReader& r) {
         detail::ScopeGuard guard(r);
-        constexpr std::size_t min_elem = kBulkFastPath ? sizeof(T) : 1u;
+        constexpr std::size_t min_elem =
+            std::is_same_v<T, std::monostate> ? 0u : (kBulkFastPath ? sizeof(T) : 1u);
         const std::size_t n = r.read_count("std::vector", min_elem);
         std::vector<T> vec;
         if constexpr (kBulkFastPath) {
@@ -1252,11 +1493,21 @@ struct Serializer<std::vector<T>> {
     }
 };
 
-// std::array<T, N>
+// std::array<T, N> (with safe LE bulk fast-path for arithmetic scalars & std::byte)
 template <typename T, std::size_t N>
 struct Serializer<std::array<T, N>> {
+    static constexpr bool kBulkFastPath =
+        (std::is_arithmetic_v<T> && !std::is_same_v<T, bool> && (sizeof(T) <= 8u)) ||
+        std::is_same_v<T, std::byte>;
+
     static void write(detail::ByteWriter& w, const std::array<T, N>& arr) {
         detail::ScopeGuard guard(w);
+        if constexpr (kBulkFastPath && N > 0u) {
+            if (detail::is_host_little_endian()) {
+                w.write_bytes(arr.data(), N * sizeof(T));
+                return;
+            }
+        }
         for (std::size_t i = 0; i < N; ++i) {
             Serializer<T>::write(w, arr[i]);
         }
@@ -1264,10 +1515,68 @@ struct Serializer<std::array<T, N>> {
     static std::array<T, N> read(detail::ByteReader& r) {
         detail::ScopeGuard guard(r);
         std::array<T, N> arr{};
+        if constexpr (kBulkFastPath && N > 0u) {
+            if (detail::is_host_little_endian()) {
+                r.read_bytes(arr.data(), N * sizeof(T));
+                return arr;
+            }
+        }
         for (std::size_t i = 0; i < N; ++i) {
             arr[i] = Serializer<T>::read(r);
         }
         return arr;
+    }
+};
+
+// std::bitset<N> (packed little-endian bit order, (N + 7) / 8 bytes)
+template <std::size_t N>
+struct Serializer<std::bitset<N>> {
+    static constexpr std::size_t kBytes = (N + 7u) / 8u;
+
+    static void write(detail::ByteWriter& w, const std::bitset<N>& bs) {
+        std::array<std::uint8_t, (kBytes > 0u ? kBytes : 1u)> packed{};
+        for (std::size_t i = 0; i < N; ++i) {
+            if (bs.test(i)) {
+                packed[i / 8u] = static_cast<std::uint8_t>(packed[i / 8u] | (1u << (i % 8u)));
+            }
+        }
+        if constexpr (kBytes > 0u) {
+            w.write_bytes(packed.data(), kBytes);
+        }
+    }
+
+    static std::bitset<N> read(detail::ByteReader& r) {
+        std::bitset<N> bs;
+        if constexpr (kBytes > 0u) {
+            std::array<std::uint8_t, kBytes> packed{};
+            r.read_bytes(packed.data(), kBytes);
+            if constexpr ((N % 8u) != 0u) {
+                const std::uint8_t valid_mask = static_cast<std::uint8_t>((1u << (N % 8u)) - 1u);
+                if ((packed[kBytes - 1u] & static_cast<std::uint8_t>(~valid_mask)) != 0u) {
+                    throw DataError("Corrupt data: non-zero padding bits in std::bitset");
+                }
+            }
+            for (std::size_t i = 0; i < N; ++i) {
+                if ((packed[i / 8u] & (1u << (i % 8u))) != 0u) {
+                    bs.set(i);
+                }
+            }
+        }
+        return bs;
+    }
+};
+
+// std::complex<T>
+template <typename T>
+struct Serializer<std::complex<T>> {
+    static void write(detail::ByteWriter& w, const std::complex<T>& c) {
+        Serializer<T>::write(w, c.real());
+        Serializer<T>::write(w, c.imag());
+    }
+    static std::complex<T> read(detail::ByteReader& r) {
+        T re = Serializer<T>::read(r);
+        T im = Serializer<T>::read(r);
+        return std::complex<T>(std::move(re), std::move(im));
     }
 };
 
@@ -1281,7 +1590,8 @@ struct Serializer<std::deque<T>> {
     }
     static std::deque<T> read(detail::ByteReader& r) {
         detail::ScopeGuard guard(r);
-        const std::size_t n = r.read_count("std::deque", 1u);
+        constexpr std::size_t min_elem = std::is_same_v<T, std::monostate> ? 0u : 1u;
+        const std::size_t n = r.read_count("std::deque", min_elem);
         std::deque<T> d;
         for (std::size_t i = 0; i < n; ++i) d.push_back(Serializer<T>::read(r));
         return d;
@@ -1298,10 +1608,33 @@ struct Serializer<std::list<T>> {
     }
     static std::list<T> read(detail::ByteReader& r) {
         detail::ScopeGuard guard(r);
-        const std::size_t n = r.read_count("std::list", 1u);
+        constexpr std::size_t min_elem = std::is_same_v<T, std::monostate> ? 0u : 1u;
+        const std::size_t n = r.read_count("std::list", min_elem);
         std::list<T> lst;
         for (std::size_t i = 0; i < n; ++i) lst.push_back(Serializer<T>::read(r));
         return lst;
+    }
+};
+
+// std::forward_list<T>
+template <typename T>
+struct Serializer<std::forward_list<T>> {
+    static void write(detail::ByteWriter& w, const std::forward_list<T>& fl) {
+        detail::ScopeGuard guard(w);
+        const auto count = static_cast<std::uint64_t>(std::distance(fl.begin(), fl.end()));
+        w.write_u64(count);
+        for (const auto& elem : fl) Serializer<T>::write(w, elem);
+    }
+    static std::forward_list<T> read(detail::ByteReader& r) {
+        detail::ScopeGuard guard(r);
+        constexpr std::size_t min_elem = std::is_same_v<T, std::monostate> ? 0u : 1u;
+        const std::size_t n = r.read_count("std::forward_list", min_elem);
+        std::forward_list<T> fl;
+        auto it = fl.before_begin();
+        for (std::size_t i = 0; i < n; ++i) {
+            it = fl.emplace_after(it, Serializer<T>::read(r));
+        }
+        return fl;
     }
 };
 
@@ -1320,6 +1653,30 @@ struct Serializer<std::map<K, V>> {
         detail::ScopeGuard guard(r);
         const std::size_t n = r.read_count("std::map", 2u);
         std::map<K, V> m;
+        for (std::size_t i = 0; i < n; ++i) {
+            K k = Serializer<K>::read(r);
+            V v = Serializer<V>::read(r);
+            m.emplace(std::move(k), std::move(v));
+        }
+        return m;
+    }
+};
+
+// std::multimap<K, V>
+template <typename K, typename V>
+struct Serializer<std::multimap<K, V>> {
+    static void write(detail::ByteWriter& w, const std::multimap<K, V>& m) {
+        detail::ScopeGuard guard(w);
+        w.write_u64(static_cast<std::uint64_t>(m.size()));
+        for (const auto& [k, v] : m) {
+            Serializer<K>::write(w, k);
+            Serializer<V>::write(w, v);
+        }
+    }
+    static std::multimap<K, V> read(detail::ByteReader& r) {
+        detail::ScopeGuard guard(r);
+        const std::size_t n = r.read_count("std::multimap", 2u);
+        std::multimap<K, V> m;
         for (std::size_t i = 0; i < n; ++i) {
             K k = Serializer<K>::read(r);
             V v = Serializer<V>::read(r);
@@ -1354,6 +1711,31 @@ struct Serializer<std::unordered_map<K, V>> {
     }
 };
 
+// std::unordered_multimap<K, V>
+template <typename K, typename V>
+struct Serializer<std::unordered_multimap<K, V>> {
+    static void write(detail::ByteWriter& w, const std::unordered_multimap<K, V>& m) {
+        detail::ScopeGuard guard(w);
+        w.write_u64(static_cast<std::uint64_t>(m.size()));
+        for (const auto& [k, v] : m) {
+            Serializer<K>::write(w, k);
+            Serializer<V>::write(w, v);
+        }
+    }
+    static std::unordered_multimap<K, V> read(detail::ByteReader& r) {
+        detail::ScopeGuard guard(r);
+        const std::size_t n = r.read_count("std::unordered_multimap", 2u);
+        std::unordered_multimap<K, V> m;
+        m.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            K k = Serializer<K>::read(r);
+            V v = Serializer<V>::read(r);
+            m.emplace(std::move(k), std::move(v));
+        }
+        return m;
+    }
+};
+
 // std::set<T>
 template <typename T>
 struct Serializer<std::set<T>> {
@@ -1371,6 +1753,23 @@ struct Serializer<std::set<T>> {
     }
 };
 
+// std::multiset<T>
+template <typename T>
+struct Serializer<std::multiset<T>> {
+    static void write(detail::ByteWriter& w, const std::multiset<T>& s) {
+        detail::ScopeGuard guard(w);
+        w.write_u64(static_cast<std::uint64_t>(s.size()));
+        for (const auto& elem : s) Serializer<T>::write(w, elem);
+    }
+    static std::multiset<T> read(detail::ByteReader& r) {
+        detail::ScopeGuard guard(r);
+        const std::size_t n = r.read_count("std::multiset", 1u);
+        std::multiset<T> s;
+        for (std::size_t i = 0; i < n; ++i) s.insert(Serializer<T>::read(r));
+        return s;
+    }
+};
+
 // std::unordered_set<T>
 template <typename T>
 struct Serializer<std::unordered_set<T>> {
@@ -1383,6 +1782,24 @@ struct Serializer<std::unordered_set<T>> {
         detail::ScopeGuard guard(r);
         const std::size_t n = r.read_count("std::unordered_set", 1u);
         std::unordered_set<T> s;
+        s.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) s.insert(Serializer<T>::read(r));
+        return s;
+    }
+};
+
+// std::unordered_multiset<T>
+template <typename T>
+struct Serializer<std::unordered_multiset<T>> {
+    static void write(detail::ByteWriter& w, const std::unordered_multiset<T>& s) {
+        detail::ScopeGuard guard(w);
+        w.write_u64(static_cast<std::uint64_t>(s.size()));
+        for (const auto& elem : s) Serializer<T>::write(w, elem);
+    }
+    static std::unordered_multiset<T> read(detail::ByteReader& r) {
+        detail::ScopeGuard guard(r);
+        const std::size_t n = r.read_count("std::unordered_multiset", 1u);
+        std::unordered_multiset<T> s;
         s.reserve(n);
         for (std::size_t i = 0; i < n; ++i) s.insert(Serializer<T>::read(r));
         return s;
@@ -1446,6 +1863,21 @@ struct Serializer<std::optional<T>> {
         detail::ScopeGuard guard(r);
         if (!Serializer<bool>::read(r)) return std::nullopt;
         return Serializer<T>::read(r);
+    }
+};
+
+// std::unique_ptr<T> (nullable owned value; recursion bounded by MAX_NESTING_DEPTH)
+template <typename T>
+struct Serializer<std::unique_ptr<T>> {
+    static void write(detail::ByteWriter& w, const std::unique_ptr<T>& ptr) {
+        detail::ScopeGuard guard(w);
+        Serializer<bool>::write(w, ptr != nullptr);
+        if (ptr != nullptr) Serializer<T>::write(w, *ptr);
+    }
+    static std::unique_ptr<T> read(detail::ByteReader& r) {
+        detail::ScopeGuard guard(r);
+        if (!Serializer<bool>::read(r)) return nullptr;
+        return std::make_unique<T>(Serializer<T>::read(r));
     }
 };
 
@@ -1609,6 +2041,52 @@ inline std::vector<std::uint8_t> read_file_bytes(const std::filesystem::path& pa
     return bytes;
 }
 
+inline std::vector<std::uint8_t> read_stream_frame(std::istream& is) {
+    std::array<std::uint8_t, HEADER_SIZE> hdr{};
+    is.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(HEADER_SIZE));
+    const auto got_hdr = static_cast<std::size_t>(is.gcount());
+    if (got_hdr < HEADER_SIZE) {
+        if (got_hdr >= 4u &&
+            (std::memcmp(hdr.data(), LEGACY_SDAT_LE.data(), 4u) == 0 ||
+             std::memcmp(hdr.data(), LEGACY_SDAT_BE.data(), 4u) == 0)) {
+            throw VersionError(
+                "Legacy SimpleDat ('SDAT') stream detected. Cask v1 uses a new portable format; "
+                "re-save the data with Cask to migrate.");
+        }
+        if (got_hdr == 0u && !is) {
+            throw FileError("Cannot read Cask header from input stream (EOF or stream error)");
+        }
+        throw DataError("Stream ended before reading complete 28-byte Cask header");
+    }
+
+    if (std::memcmp(hdr.data(), MAGIC.data(), 4u) != 0) {
+        if (std::memcmp(hdr.data(), LEGACY_SDAT_LE.data(), 4u) == 0 ||
+            std::memcmp(hdr.data(), LEGACY_SDAT_BE.data(), 4u) == 0) {
+            throw VersionError(
+                "Legacy SimpleDat ('SDAT') stream detected. Cask v1 uses a new portable format; "
+                "re-save the data with Cask to migrate.");
+        }
+        throw VersionError("Invalid magic bytes: not a Cask stream");
+    }
+
+    const std::uint32_t stored_size = decode_u32_le(hdr.data() + 16u);
+    if (static_cast<std::size_t>(stored_size) > MAX_FILE_BYTES ||
+        HEADER_SIZE + static_cast<std::size_t>(stored_size) > MAX_FILE_BYTES) {
+        throw SizeError("Stream header stored payload size exceeds MAX_FILE_BYTES");
+    }
+
+    std::vector<std::uint8_t> frame(HEADER_SIZE + static_cast<std::size_t>(stored_size));
+    std::memcpy(frame.data(), hdr.data(), HEADER_SIZE);
+    if (stored_size > 0u) {
+        is.read(reinterpret_cast<char*>(frame.data() + HEADER_SIZE),
+                static_cast<std::streamsize>(stored_size));
+        if (static_cast<std::size_t>(is.gcount()) != static_cast<std::size_t>(stored_size)) {
+            throw DataError("Unexpected end of stream: Cask payload is truncated");
+        }
+    }
+    return frame;
+}
+
 } // namespace detail
 
 /**
@@ -1730,9 +2208,31 @@ T deserialize(const std::vector<std::uint8_t>& bytes) {
 template <typename T>
 void save(const std::filesystem::path& path, const T& data, SaveOptions opts = {}) {
     const std::vector<std::uint8_t> frame = serialize(data, opts);
+    if (opts.create_directories && path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            throw FileError("Cannot create parent directories for \"" + path.string() +
+                            "\": " + ec.message());
+        }
+    }
     detail::TempFileGuard guard(path);
     guard.write_all(frame.data(), frame.size());
     guard.commit();
+}
+
+/**
+ * @brief Serialize `data` and write a single Cask frame to `os`.
+ * Multiple frames may be written sequentially to the same stream.
+ */
+template <typename T>
+void save(std::ostream& os, const T& data, SaveOptions opts = {}) {
+    const std::vector<std::uint8_t> frame = serialize(data, opts);
+    os.write(reinterpret_cast<const char*>(frame.data()),
+             static_cast<std::streamsize>(frame.size()));
+    if (!os) {
+        throw FileError("Write failure while writing Cask frame to output stream");
+    }
 }
 
 /**
@@ -1742,6 +2242,16 @@ template <typename T>
 T load(const std::filesystem::path& path) {
     const std::vector<std::uint8_t> bytes = detail::read_file_bytes(path);
     return deserialize<T>(bytes.data(), bytes.size());
+}
+
+/**
+ * @brief Read and deserialize a single Cask frame of type `T` from `is`.
+ * Consumes exactly one frame so multiple objects can be read sequentially.
+ */
+template <typename T>
+T load(std::istream& is) {
+    const std::vector<std::uint8_t> frame = detail::read_stream_frame(is);
+    return deserialize<T>(frame.data(), frame.size());
 }
 
 /**
@@ -1764,6 +2274,11 @@ inline FileInfo inspect(const std::vector<std::uint8_t>& bytes) {
 inline FileInfo inspect(const std::filesystem::path& path) {
     const std::vector<std::uint8_t> bytes = detail::read_file_bytes(path);
     return inspect(bytes.data(), bytes.size());
+}
+
+inline FileInfo inspect(std::istream& is) {
+    const std::vector<std::uint8_t> frame = detail::read_stream_frame(is);
+    return inspect(frame.data(), frame.size());
 }
 
 // ============================================================================
@@ -1812,6 +2327,20 @@ Result<void> try_save(const std::filesystem::path& path,
 }
 
 template <typename T>
+Result<void> try_save(std::ostream& os,
+                      const T& data,
+                      SaveOptions opts = {}) noexcept {
+    try {
+        save(os, data, opts);
+        return Result<void>::success();
+    } catch (const Error& e) {
+        return Result<void>::failure(e.code(), e.what());
+    } catch (const std::exception& e) {
+        return Result<void>::failure(ErrorCode::FileIO, e.what());
+    }
+}
+
+template <typename T>
 Result<T> try_load(const std::filesystem::path& path) noexcept {
     try {
         return Result<T>::success(load<T>(path));
@@ -1820,6 +2349,31 @@ Result<T> try_load(const std::filesystem::path& path) noexcept {
     } catch (const std::exception& e) {
         return Result<T>::failure(ErrorCode::DataCorrupt, e.what());
     }
+}
+
+template <typename T>
+Result<T> try_load(std::istream& is) noexcept {
+    try {
+        return Result<T>::success(load<T>(is));
+    } catch (const Error& e) {
+        return Result<T>::failure(e.code(), e.what());
+    } catch (const std::exception& e) {
+        return Result<T>::failure(ErrorCode::DataCorrupt, e.what());
+    }
+}
+
+inline Result<FileInfo> try_inspect(const std::uint8_t* data, std::size_t size) noexcept {
+    try {
+        return Result<FileInfo>::success(inspect(data, size));
+    } catch (const Error& e) {
+        return Result<FileInfo>::failure(e.code(), e.what());
+    } catch (const std::exception& e) {
+        return Result<FileInfo>::failure(ErrorCode::DataCorrupt, e.what());
+    }
+}
+
+inline Result<FileInfo> try_inspect(const std::vector<std::uint8_t>& bytes) noexcept {
+    return try_inspect(bytes.data(), bytes.size());
 }
 
 inline Result<FileInfo> try_inspect(const std::filesystem::path& path) noexcept {
@@ -1832,13 +2386,135 @@ inline Result<FileInfo> try_inspect(const std::filesystem::path& path) noexcept 
     }
 }
 
+inline Result<FileInfo> try_inspect(std::istream& is) noexcept {
+    try {
+        return Result<FileInfo>::success(inspect(is));
+    } catch (const Error& e) {
+        return Result<FileInfo>::failure(e.code(), e.what());
+    } catch (const std::exception& e) {
+        return Result<FileInfo>::failure(ErrorCode::DataCorrupt, e.what());
+    }
+}
+
+// ============================================================================
+// 10. Keyed Section Store (`cask::Bundle`) for Multi-Object & Evolving Saves
+//
+// Stores heterogeneous typed entries under string keys, each encoded as a full
+// type-checked, CRC-32-verified Cask frame. Ideal for game saves, project files,
+// and forward/backward-compatible schemas where new sections are added over time.
+// ============================================================================
+
+class Bundle {
+public:
+    using MapType = std::map<std::string, std::vector<std::uint8_t>>;
+
+    template <typename T>
+    void set(std::string key, const T& value, SaveOptions opts = {}) {
+        entries_[std::move(key)] = serialize(value, opts);
+    }
+
+    template <typename T>
+    T get(const std::string& key) const {
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            throw KeyNotFoundError("Key not found in cask::Bundle: \"" + key + "\"");
+        }
+        return deserialize<T>(it->second);
+    }
+
+    template <typename T>
+    Result<T> try_get(const std::string& key) const noexcept {
+        try {
+            return Result<T>::success(get<T>(key));
+        } catch (const Error& e) {
+            return Result<T>::failure(e.code(), e.what());
+        } catch (const std::exception& e) {
+            return Result<T>::failure(ErrorCode::DataCorrupt, e.what());
+        }
+    }
+
+    template <typename T, typename U>
+    T get_or(const std::string& key, U&& fallback) const {
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            return static_cast<T>(std::forward<U>(fallback));
+        }
+        return deserialize<T>(it->second);
+    }
+
+    bool has(const std::string& key) const noexcept {
+        return entries_.find(key) != entries_.end();
+    }
+
+    bool remove(const std::string& key) noexcept {
+        return entries_.erase(key) > 0u;
+    }
+
+    void clear() noexcept { entries_.clear(); }
+    bool empty() const noexcept { return entries_.empty(); }
+    std::size_t size() const noexcept { return entries_.size(); }
+
+    std::vector<std::string> keys() const {
+        std::vector<std::string> out;
+        out.reserve(entries_.size());
+        for (const auto& [k, _] : entries_) out.push_back(k);
+        return out;
+    }
+
+    FileInfo inspect(const std::string& key) const {
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            throw KeyNotFoundError("Key not found in cask::Bundle: \"" + key + "\"");
+        }
+        return ::cask::inspect(it->second);
+    }
+
+    Result<FileInfo> try_inspect(const std::string& key) const noexcept {
+        try {
+            return Result<FileInfo>::success(inspect(key));
+        } catch (const Error& e) {
+            return Result<FileInfo>::failure(e.code(), e.what());
+        } catch (const std::exception& e) {
+            return Result<FileInfo>::failure(ErrorCode::DataCorrupt, e.what());
+        }
+    }
+
+    bool operator==(const Bundle& other) const noexcept { return entries_ == other.entries_; }
+    bool operator!=(const Bundle& other) const noexcept { return entries_ != other.entries_; }
+
+private:
+    friend struct Serializer<Bundle>;
+    MapType entries_;
+};
+
+template <>
+struct TypeTag<Bundle> {
+    static constexpr std::uint64_t hash() noexcept {
+        return detail::fnv1a_str(detail::FNV1A64_OFFSET, "cask::Bundle");
+    }
+};
+
+template <>
+struct Serializer<Bundle> {
+    static void write(detail::ByteWriter& w, const Bundle& b) {
+        Serializer<Bundle::MapType>::write(w, b.entries_);
+    }
+    static Bundle read(detail::ByteReader& r) {
+        Bundle b;
+        b.entries_ = Serializer<Bundle::MapType>::read(r);
+        return b;
+    }
+};
+
 } // namespace cask
 
 // ============================================================================
-// 10. Single-Declaration Reflective Struct Macro: CASK_STRUCT(Type, f1, f2...)
+// 11. Single-Declaration Reflective Struct Macros:
+//       CASK_STRUCT(Type, f1, f2, ...)   — up to 64 fields
+//       CASK_EMPTY_STRUCT(Type)          — 0-field tag/marker structs
 //
 // List each field ONCE — automatically generates `cask::TypeTag<Type>` and
-// `cask::Serializer<Type>` for up to 32 fields.
+// `cask::Serializer<Type>`.
 //
 // Example:
 //   struct Vec3 { float x, y, z; };
@@ -1879,23 +2555,65 @@ inline Result<FileInfo> try_inspect(const std::filesystem::path& path) noexcept 
 #define CASK_DETAIL_FE_30(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_29(M, __VA_ARGS__))
 #define CASK_DETAIL_FE_31(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_30(M, __VA_ARGS__))
 #define CASK_DETAIL_FE_32(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_31(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_33(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_32(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_34(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_33(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_35(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_34(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_36(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_35(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_37(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_36(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_38(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_37(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_39(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_38(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_40(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_39(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_41(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_40(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_42(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_41(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_43(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_42(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_44(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_43(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_45(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_44(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_46(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_45(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_47(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_46(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_48(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_47(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_49(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_48(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_50(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_49(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_51(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_50(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_52(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_51(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_53(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_52(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_54(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_53(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_55(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_54(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_56(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_55(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_57(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_56(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_58(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_57(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_59(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_58(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_60(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_59(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_61(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_60(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_62(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_61(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_63(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_62(M, __VA_ARGS__))
+#define CASK_DETAIL_FE_64(M, x, ...) M(x) CASK_DETAIL_EXPAND(CASK_DETAIL_FE_63(M, __VA_ARGS__))
 
 #define CASK_DETAIL_GET_MACRO( \
-    _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, \
+    _1,  _2,  _3,  _4,  _5,  _6,  _7,  _8,  _9,  _10, _11, _12, _13, _14, _15, _16, \
     _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, _27, _28, _29, _30, _31, _32, \
+    _33, _34, _35, _36, _37, _38, _39, _40, _41, _42, _43, _44, _45, _46, _47, _48, \
+    _49, _50, _51, _52, _53, _54, _55, _56, _57, _58, _59, _60, _61, _62, _63, _64, \
     NAME, ...) NAME
 
 #define CASK_DETAIL_FOR_EACH(M, ...) \
     CASK_DETAIL_EXPAND(CASK_DETAIL_GET_MACRO( \
         __VA_ARGS__, \
+        CASK_DETAIL_FE_64, CASK_DETAIL_FE_63, CASK_DETAIL_FE_62, CASK_DETAIL_FE_61, \
+        CASK_DETAIL_FE_60, CASK_DETAIL_FE_59, CASK_DETAIL_FE_58, CASK_DETAIL_FE_57, \
+        CASK_DETAIL_FE_56, CASK_DETAIL_FE_55, CASK_DETAIL_FE_54, CASK_DETAIL_FE_53, \
+        CASK_DETAIL_FE_52, CASK_DETAIL_FE_51, CASK_DETAIL_FE_50, CASK_DETAIL_FE_49, \
+        CASK_DETAIL_FE_48, CASK_DETAIL_FE_47, CASK_DETAIL_FE_46, CASK_DETAIL_FE_45, \
+        CASK_DETAIL_FE_44, CASK_DETAIL_FE_43, CASK_DETAIL_FE_42, CASK_DETAIL_FE_41, \
+        CASK_DETAIL_FE_40, CASK_DETAIL_FE_39, CASK_DETAIL_FE_38, CASK_DETAIL_FE_37, \
+        CASK_DETAIL_FE_36, CASK_DETAIL_FE_35, CASK_DETAIL_FE_34, CASK_DETAIL_FE_33, \
         CASK_DETAIL_FE_32, CASK_DETAIL_FE_31, CASK_DETAIL_FE_30, CASK_DETAIL_FE_29, \
         CASK_DETAIL_FE_28, CASK_DETAIL_FE_27, CASK_DETAIL_FE_26, CASK_DETAIL_FE_25, \
         CASK_DETAIL_FE_24, CASK_DETAIL_FE_23, CASK_DETAIL_FE_22, CASK_DETAIL_FE_21, \
         CASK_DETAIL_FE_20, CASK_DETAIL_FE_19, CASK_DETAIL_FE_18, CASK_DETAIL_FE_17, \
         CASK_DETAIL_FE_16, CASK_DETAIL_FE_15, CASK_DETAIL_FE_14, CASK_DETAIL_FE_13, \
-        CASK_DETAIL_FE_12, CASK_DETAIL_FE_11, CASK_DETAIL_FE_10, CASK_DETAIL_FE_9, \
-        CASK_DETAIL_FE_8,  CASK_DETAIL_FE_7,  CASK_DETAIL_FE_6,  CASK_DETAIL_FE_5, \
-        CASK_DETAIL_FE_4,  CASK_DETAIL_FE_3,  CASK_DETAIL_FE_2,  CASK_DETAIL_FE_1 \
+        CASK_DETAIL_FE_12, CASK_DETAIL_FE_11, CASK_DETAIL_FE_10, CASK_DETAIL_FE_9,  \
+        CASK_DETAIL_FE_8,  CASK_DETAIL_FE_7,  CASK_DETAIL_FE_6,  CASK_DETAIL_FE_5,  \
+        CASK_DETAIL_FE_4,  CASK_DETAIL_FE_3,  CASK_DETAIL_FE_2,  CASK_DETAIL_FE_1   \
     )(M, __VA_ARGS__))
 
 #define CASK_DETAIL_HASH_FIELD(FIELD) \
@@ -1915,8 +2633,14 @@ inline Result<FileInfo> try_inspect(const std::filesystem::path& path) noexcept 
     struct TypeTag<TYPE> { \
         using _cask_type = TYPE; \
         static std::uint64_t hash() noexcept { \
+            bool& _cask_active = ::cask::detail::TypeHashRecursionGuard<TYPE>::active(); \
+            if (_cask_active) { \
+                return ::cask::detail::fnv1a_str(::cask::detail::FNV1A64_OFFSET, "rec:" #TYPE); \
+            } \
+            _cask_active = true; \
             std::uint64_t h = ::cask::detail::fnv1a_str(::cask::detail::FNV1A64_OFFSET, "struct:" #TYPE "{"); \
             CASK_DETAIL_FOR_EACH(CASK_DETAIL_HASH_FIELD, __VA_ARGS__) \
+            _cask_active = false; \
             return ::cask::detail::fnv1a_update(h, '}'); \
         } \
     }; \
@@ -1932,5 +2656,20 @@ inline Result<FileInfo> try_inspect(const std::filesystem::path& path) noexcept 
             CASK_DETAIL_FOR_EACH(CASK_DETAIL_READ_FIELD, __VA_ARGS__) \
             return _cask_r; \
         } \
+    }; \
+    }
+
+#define CASK_EMPTY_STRUCT(TYPE) \
+    namespace cask { \
+    template <> \
+    struct TypeTag<TYPE> { \
+        static constexpr std::uint64_t hash() noexcept { \
+            return ::cask::detail::fnv1a_str(::cask::detail::FNV1A64_OFFSET, "struct:" #TYPE "{}"); \
+        } \
+    }; \
+    template <> \
+    struct Serializer<TYPE> { \
+        static void write(::cask::detail::ByteWriter&, const TYPE&) noexcept {} \
+        static TYPE read(::cask::detail::ByteReader&) noexcept { return TYPE{}; } \
     }; \
     }
